@@ -400,15 +400,49 @@ def delete_link(
     return {"ok": True, "deleted": cursor.rowcount}
 
 
-def list_appointments(username):
+def list_appointments(username, open_only=False):
     result = autoservice_request(
         "GET", "/api/bot/appointments", username
     )
-    return result.get("appointments", [])
+    appointments = result.get("appointments", [])
+    if open_only:
+        closed_statuses = {
+            "done", "completed", "complete",
+            "cancelled", "canceled", "closed",
+        }
+        appointments = [
+            ap for ap in appointments
+            if str(ap.get("status", "")).strip().lower() not in closed_statuses
+        ]
+    return appointments
+
+
+def russian_status(status):
+    value = str(status or "").strip().lower()
+    labels = {
+        "new": "🆕 Новая",
+        "created": "🆕 Новая",
+        "pending": "⏳ Ожидает",
+        "confirmed": "📅 Подтверждена",
+        "scheduled": "📅 Запланирована",
+        "in_progress": "🔧 В работе",
+        "in progress": "🔧 В работе",
+        "working": "🔧 В работе",
+        "done": "✅ Выполнен",
+        "completed": "✅ Выполнен",
+        "complete": "✅ Выполнен",
+        "closed": "✅ Закрыт",
+        "cancelled": "❌ Отменена",
+        "canceled": "❌ Отменена",
+        "cancel": "❌ Отменена",
+    }
+    return labels.get(value, f"❔ {status or 'Не указан'}")
 
 
 def show_appointments(chat_id, username, purpose):
-    appointments = list_appointments(username)
+    appointments = list_appointments(
+        username, open_only=(purpose == "addappt")
+    )
     if not appointments:
         bot_reply(chat_id, "Записей не найдено.", main_menu())
         return
@@ -804,7 +838,7 @@ async def telegram_webhook(
                 return {"ok": True}
 
         if text == "Мои записи":
-            appointments = list_appointments(username)
+            appointments = list_appointments(username, open_only=True)
             if not appointments:
                 bot_reply(chat_id, "Записей не найдено.", main_menu())
             else:
@@ -813,7 +847,7 @@ async def telegram_webhook(
                         chat_id,
                         "\n".join([
                             f"Запись #{ap.get('id', '—')}",
-                            f"Статус: {ap.get('status', '—')}",
+                            f"Статус: {russian_status(ap.get('status'))}",
                             f"Время: {ap.get('start', '—')}",
                             f"Клиент: {ap.get('client', '—')}",
                             f"Автомобиль: {ap.get('vehicle', '—')}",
