@@ -6,6 +6,7 @@ import os
 import secrets
 import sqlite3
 import time
+from datetime import datetime
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
@@ -177,6 +178,7 @@ def main_menu():
             [{"text": "Мои записи"}, {"text": "Создать запись"}],
             [{"text": "Каталог"}, {"text": "Добавить позицию"}],
             [{"text": "Закрыть заказ"}, {"text": "Помощь"}],
+            [{"text": "Отмена"}],
         ],
         "resize_keyboard": True,
     }
@@ -411,63 +413,84 @@ def start_create(chat_id, username):
 
 
 def continue_create(chat_id, username, state, text):
-    data = state["data"]
-    step = state["step"]
+    data = state.get("data", {})
+    step = state.get("step")
+    value = text.strip()
 
-    prompts = {
-        "client_name": ("phone", "Введите телефон клиента:"),
-        "phone": ("start", "Введите дату и время, например 2026-12-07T10:30:"),
-        "start": ("make", "Введите марку автомобиля (или —):"),
-        "make": ("model", "Введите модель автомобиля (или —):"),
-        "model": ("plate", "Введите номер автомобиля (или —):"),
-        "plate": ("duration", "Введите длительность в минутах (по умолчанию 60):"),
-    }
+    if step == "client_name":
+        if not value:
+            bot_reply(chat_id, "Имя клиента не должно быть пустым. Для отмены — /cancel.")
+            return
+        data["client_name"] = value[:200]
+        state.update(step="phone", data=data)
+        save_state(chat_id, username, state)
+        bot_reply(chat_id, "Введите телефон клиента. Для отмены — /cancel.")
+        return
+
+    if step == "phone":
+        if not value:
+            bot_reply(chat_id, "Телефон не должен быть пустым. Для отмены — /cancel.")
+            return
+        data["phone"] = value[:30]
+        state.update(step="start", data=data)
+        save_state(chat_id, username, state)
+        bot_reply(chat_id, "Введите дату и время в формате ДД.ММ.ГГГГ ЧЧ:ММ, например 07.12.2026 10:30. Для отмены — /cancel.")
+        return
+
+    if step == "start":
+        try:
+            start_dt = datetime.strptime(value, "%d.%m.%Y %H:%M")
+        except ValueError:
+            bot_reply(chat_id, "Неверный формат. Используйте ДД.ММ.ГГГГ ЧЧ:ММ, например 07.12.2026 10:30.")
+            return
+        if start_dt <= datetime.now():
+            bot_reply(chat_id, "Дата и время должны быть в будущем. Введите дату ещё раз.")
+            return
+        data["start"] = start_dt.isoformat(timespec="minutes")
+        state.update(step="make", data=data)
+        save_state(chat_id, username, state)
+        bot_reply(chat_id, "Введите марку автомобиля или отправьте «—».")
+        return
+
+    if step in ("make", "model", "plate"):
+        data[step] = "" if value in ("—", "-") else value[:50]
+        next_step = {"make": "model", "model": "plate", "plate": "duration"}[step]
+        prompt = {
+            "model": "Введите модель автомобиля или отправьте «—».",
+            "plate": "Введите номер автомобиля или отправьте «—».",
+            "duration": "Введите длительность в минутах (15–600), или 60 для стандартного часа.",
+        }[next_step]
+        state.update(step=next_step, data=data)
+        save_state(chat_id, username, state)
+        bot_reply(chat_id, prompt)
+        return
 
     if step == "duration":
         try:
-            duration = 60 if text.strip() in ("", "—", "-") else int(text)
+            duration = 60 if value in ("", "—", "-") else int(value)
             if not 15 <= duration <= 600:
-                raise ValueError()
+                raise ValueError
         except ValueError:
-            bot_reply(chat_id, "Укажите длительность числом от 15 до 600 минут.")
+            bot_reply(chat_id, "Укажите число от 15 до 600 минут (или 60).")
             return
         data["duration"] = duration
-
-        posts_result = autoservice_request("GET", "/api/bot/posts", username)
-        posts = posts_result.get("posts", [])
+        try:
+            posts_result = autoservice_request("GET", "/api/bot/posts", username)
+            posts = posts_result.get("posts", [])
+        except RuntimeError as exc:
+            bot_reply(chat_id, f"Не удалось загрузить посты: {command_error(exc)}", main_menu())
+            return
         if not posts:
             clear_state(chat_id)
             bot_reply(chat_id, "Нет доступных активных постов.", main_menu())
             return
-        state["step"] = "choose_post"
-        state["data"] = data
+        state.update(step="choose_post", data=data)
         save_state(chat_id, username, state)
-        bot_reply(
-            chat_id,
-            "Выберите пост для записи:",
-            inline_rows(posts, "createpost", lambda p: p.get("name", f"Пост {p['id']}")),
-        )
+        bot_reply(chat_id, "Выберите пост для записи:", inline_rows(posts, "createpost", lambda p: p.get("name", f"Пост {p['id']}")))
         return
 
-    if step in prompts:
-        next_step, prompt = prompts[step]
-        value = text.strip()
-        if step in ("make", "model", "plate") and value in ("—", "-"):
-            value = ""
-        if step == "client_name" and not value:
-            bot_reply(chat_id, "Имя клиента не должно быть пустым.")
-            return
-        if step == "phone" and not value:
-            bot_reply(chat_id, "Телефон не должен быть пустым.")
-            return
-        if step == "start" and not value:
-            bot_reply(chat_id, "Введите дату и время записи.")
-            return
-        data[step] = value
-        state["step"] = next_step
-        state["data"] = data
-        save_state(chat_id, username, state)
-        bot_reply(chat_id, prompt, main_menu())
+    clear_state(chat_id)
+    bot_reply(chat_id, "Сценарий сброшен. Начните заново через меню.", main_menu())
 
 
 def handle_callback(callback):
@@ -673,9 +696,13 @@ async def telegram_webhook(
         bot_reply(chat_id, reply, main_menu())
         return {"ok": True}
 
-    if command in ("/cancel", "Отмена"):
+    if command in ("/cancel", "/stop") or text.strip() == "Отмена":
         clear_state(chat_id)
-        bot_reply(chat_id, "Действие отменено.", main_menu())
+        bot_reply(chat_id, "Действие отменено. Выберите команду в меню.", main_menu())
+        return {"ok": True}
+
+    if command == "/menu":
+        bot_reply(chat_id, "Текущий сценарий сохранён. Для отмены отправьте /cancel.", main_menu())
         return {"ok": True}
 
     if command in ("/help", "Помощь"):
@@ -694,6 +721,13 @@ async def telegram_webhook(
             main_menu(),
         )
         return {"ok": True}
+
+    # Команды меню не должны приниматься за значения полей сценария.
+    menu_actions = {"Мои записи", "Создать запись", "Каталог", "Добавить позицию", "Закрыть заказ"}
+    if text.strip() in menu_actions:
+        clear_state(chat_id)
+        if text.strip() != "Создать запись":
+            bot_reply(chat_id, "Предыдущий незавершённый сценарий отменён.", main_menu())
 
     try:
         current = get_state(chat_id)
@@ -841,3 +875,4 @@ if __name__ == "__main__":
 
     port = int(os.getenv("PORT", "3000"))
     uvicorn.run(app, host="0.0.0.0", port=port)
+
