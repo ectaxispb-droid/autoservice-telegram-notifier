@@ -265,11 +265,26 @@ class EventRequest(BaseModel):
     client_phone: str = Field(default="", max_length=40)
     amount: Optional[float] = None
     appointment_url: str = Field(default="", max_length=500)
+    comment: str = Field(default="", max_length=3500)
+    author: str = Field(default="", max_length=100)
+    event_id_display: str = Field(default="", max_length=128)
 
 
 def build_event_message(item: EventRequest) -> str:
     def esc(value):
         return html.escape(str(value or ""), quote=True)
+
+    if item.event_type == "appointment_comment":
+        lines = ["<b>Комментарий к заказ-наряду №" + esc(item.event_id_display) + "</b>"]
+        if item.author:
+            lines.append("<b>Автор:</b> " + esc(item.author))
+        if item.vehicle:
+            lines.append("<b>Автомобиль:</b> " + esc(item.vehicle))
+        if item.comment:
+            lines.append("<b>Комментарий:</b>\n" + esc(item.comment))
+        if item.appointment_url:
+            lines.append('<a href="' + esc(item.appointment_url) + '">Открыть заказ-наряд</a>')
+        return "\n".join(lines)
 
     titles = {
         "new": "Создана запись",
@@ -508,6 +523,13 @@ def handle_callback(callback):
         return
 
     try:
+        if data.startswith("comment:"):
+            appointment_id = int(data.split(":", 1)[1])
+            save_state(chat_id, username, {"flow": "comment_reply", "appointment_id": appointment_id})
+            answer_callback(callback_id, "Напишите ответ сообщением боту")
+            bot_reply(chat_id, f"Введите комментарий к заказ-наряду №{appointment_id}. Для отмены — /cancel")
+            return
+
         if data.startswith("createpost:"):
             current = get_state(chat_id)
             if not current:
@@ -733,6 +755,16 @@ async def telegram_webhook(
         current = get_state(chat_id)
         if current:
             stored_username, state = current
+            if stored_username == username and state.get("flow") == "comment_reply":
+                if not text.strip():
+                    bot_reply(chat_id, "Комментарий пуст. Отправьте текст или /cancel.")
+                    return {"ok": True}
+                appointment_id = int(state["appointment_id"])
+                autoservice_request("POST", f"/api/bot/appointments/{appointment_id}/comments",
+                                    username, {"text": text.strip()[:2000]})
+                clear_state(chat_id)
+                bot_reply(chat_id, f"Комментарий добавлен к заказ-наряду №{appointment_id}.", main_menu())
+                return {"ok": True}
             if stored_username != username:
                 clear_state(chat_id)
                 current = None
@@ -855,6 +887,7 @@ def notify_event(
                     "chat_id": row["chat_id"],
                     "text": message,
                     "parse_mode": "HTML",
+                    **({"reply_markup": {"inline_keyboard": [[{"text": "Ответить комментарием", "callback_data": f"comment:{item.event_id_display}"}]]}} if item.event_type == "appointment_comment" and item.event_id_display.isdigit() else {}),
                 },
             )
             sent += 1
@@ -875,4 +908,3 @@ if __name__ == "__main__":
 
     port = int(os.getenv("PORT", "3000"))
     uvicorn.run(app, host="0.0.0.0", port=port)
-
