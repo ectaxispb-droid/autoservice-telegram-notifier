@@ -275,7 +275,7 @@ def build_event_message(item: EventRequest) -> str:
         return html.escape(str(value or ""), quote=True)
 
     if item.event_type == "appointment_comment":
-        lines = ["<b>Комментарий к заказ-наряду №" + esc(item.event_id_display) + "</b>"]
+        lines = ["<b>📝 Новый комментарий к заказ-наряду №" + esc(item.event_id_display) + "</b>"]
         if item.author:
             lines.append("<b>Автор:</b> " + esc(item.author))
         if item.vehicle:
@@ -287,14 +287,20 @@ def build_event_message(item: EventRequest) -> str:
         return "\n".join(lines)
 
     titles = {
-        "new": "Создана запись",
-        "created": "Создана запись",
-        "appointment_created": "Создана запись",
-        "updated": "Запись изменена",
-        "appointment_updated": "Запись изменена",
-        "cancelled": "Запись отменена",
-        "appointment_cancelled": "Запись отменена",
-        "order_created": "Создан заказ-наряд",
+        "new": "🆕 Создана запись",
+        "created": "🆕 Создана запись",
+        "appointment_created": "🆕 Создана запись",
+        "updated": "✏️ Запись изменена",
+        "appointment_updated": "✏️ Запись изменена",
+        "cancelled": "❌ Запись отменена",
+        "appointment_cancelled": "❌ Запись отменена",
+        "completed": "✅ Заказ выполнен",
+        "done": "✅ Заказ выполнен",
+        "appointment_completed": "✅ Заказ выполнен",
+        "appointment_done": "✅ Заказ выполнен",
+        "order_completed": "✅ Заказ выполнен",
+        "order_done": "✅ Заказ выполнен",
+        "order_created": "🆕 Создан заказ-наряд",
     }
 
     lines = [
