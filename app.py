@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from contextlib import contextmanager
 from typing import Optional
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlencode
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -27,7 +27,6 @@ BOT_TOKEN = required_env("TELEGRAM_BOT_TOKEN")
 API_SECRET = required_env("NOTIFIER_API_SECRET")
 WEBHOOK_SECRET = required_env("TELEGRAM_WEBHOOK_SECRET")
 AUTOSERVICE_API_URL = os.getenv("AUTOSERVICE_API_URL", "").rstrip("/")
-
 BOT_USERNAME = os.getenv(
     "TELEGRAM_BOT_USERNAME",
     "expressautomaster24_bot",
@@ -44,7 +43,6 @@ def db():
 
     conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
-
     try:
         conn.execute(
             """
@@ -74,13 +72,24 @@ def db():
             ON subscriptions(tenant_id)
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bot_states (
+                chat_id TEXT PRIMARY KEY,
+                username TEXT NOT NULL,
+                state_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """
+        )
         conn.commit()
         yield conn
     finally:
         conn.close()
 
+
 def autoservice_request(method: str, path: str, username: str, payload=None):
-    """Вызов Flask API сайта. К базе сайта notifier не подключается."""
+    """Вызов API сайта; база сайта из notifier не используется."""
     if not AUTOSERVICE_API_URL:
         raise RuntimeError("Не задан AUTOSERVICE_API_URL")
 
@@ -94,7 +103,6 @@ def autoservice_request(method: str, path: str, username: str, payload=None):
     }
 
     if method.upper() == "GET":
-        from urllib.parse import urlencode
         url += ("&" if "?" in url else "?") + urlencode(data)
         body = None
     else:
@@ -112,7 +120,7 @@ def autoservice_request(method: str, path: str, username: str, payload=None):
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
         try:
-            detail = exc.read().decode("utf-8")[:500]
+            detail = exc.read().decode("utf-8")[:400]
         except Exception:
             detail = ""
         raise RuntimeError(f"Сайт вернул HTTP {exc.code}: {detail}") from exc
@@ -120,57 +128,122 @@ def autoservice_request(method: str, path: str, username: str, payload=None):
         raise RuntimeError("Не удалось связаться с API сайта") from exc
 
 
-def bot_reply(chat_id: int, text: str, keyboard=None):
-    payload = {"chat_id": chat_id, "text": text}
-    if keyboard:
-        payload["reply_markup"] = keyboard
-    telegram("sendMessage", payload)
-
-
-def main_menu():
-    return {
-        "keyboard": [
-            [{"text": "Мои записи"}, {"text": "Каталог"}],
-            [{"text": "Добавить позицию"}, {"text": "Закрыть заказ"}],
-            [{"text": "Помощь"}],
-        ],
-        "resize_keyboard": True,
-    }
-
-
-def command_error(exc: Exception) -> str:
-    # Не отправляем пользователю traceback или секреты.
-    text = str(exc)
-    return html.escape(text[:500] or "Операция не выполнена.")
-def telegram(method: str, payload: dict) -> None:
+def telegram(method: str, payload: dict):
     request = urllib.request.Request(
         f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-
     try:
         with urllib.request.urlopen(request, timeout=12) as response:
             result = json.loads(response.read().decode("utf-8"))
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        json.JSONDecodeError,
-    ) as exc:
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
         raise RuntimeError("Telegram API недоступен") from exc
 
     if not result.get("ok"):
         raise RuntimeError("Telegram отклонил запрос")
+    return result.get("result")
 
 
-def verify_authorization(authorization: Optional[str]) -> None:
+def bot_reply(chat_id, text: str, keyboard=None):
+    payload = {"chat_id": chat_id, "text": text}
+    if keyboard:
+        payload["reply_markup"] = keyboard
+    telegram("sendMessage", payload)
+
+
+def edit_message(chat_id, message_id, text: str, keyboard=None):
+    payload = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+    }
+    if keyboard:
+        payload["reply_markup"] = keyboard
+    telegram("editMessageText", payload)
+
+
+def answer_callback(callback_id, text=""):
+    telegram(
+        "answerCallbackQuery",
+        {"callback_query_id": callback_id, "text": text[:190]},
+    )
+
+
+def main_menu():
+    return {
+        "keyboard": [
+            [{"text": "Мои записи"}, {"text": "Создать запись"}],
+            [{"text": "Каталог"}, {"text": "Добавить позицию"}],
+            [{"text": "Закрыть заказ"}, {"text": "Помощь"}],
+        ],
+        "resize_keyboard": True,
+    }
+
+
+def inline_rows(items, prefix, label_func, limit=40):
+    rows = []
+    for item in items[:limit]:
+        button_text = str(label_func(item))[:60]
+        rows.append(
+            [{
+                "text": button_text,
+                "callback_data": f"{prefix}:{item['id']}",
+            }]
+        )
+    return {"inline_keyboard": rows}
+
+
+def save_state(chat_id, username, state):
+    with db() as conn:
+        conn.execute(
+            """
+            INSERT INTO bot_states(chat_id, username, state_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                username=excluded.username,
+                state_json=excluded.state_json,
+                updated_at=excluded.updated_at
+            """,
+            (
+                str(chat_id),
+                username,
+                json.dumps(state, ensure_ascii=False),
+                int(time.time()),
+            ),
+        )
+        conn.commit()
+
+
+def get_state(chat_id):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT username, state_json FROM bot_states WHERE chat_id=?",
+            (str(chat_id),),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        return row["username"], json.loads(row["state_json"])
+    except (TypeError, json.JSONDecodeError):
+        clear_state(chat_id)
+        return None
+
+
+def clear_state(chat_id):
+    with db() as conn:
+        conn.execute("DELETE FROM bot_states WHERE chat_id=?", (str(chat_id),))
+        conn.commit()
+
+
+def command_error(exc: Exception) -> str:
+    return html.escape(str(exc)[:400] or "Операция не выполнена.")
+
+
+def verify_authorization(authorization: Optional[str]):
     expected = "Bearer " + API_SECRET
-
-    if not authorization or not hmac.compare_digest(
-        authorization,
-        expected,
-    ):
+    if not authorization or not hmac.compare_digest(authorization, expected):
         raise HTTPException(status_code=401, detail="unauthorized")
 
 
@@ -192,6 +265,44 @@ class EventRequest(BaseModel):
     appointment_url: str = Field(default="", max_length=500)
 
 
+def build_event_message(item: EventRequest) -> str:
+    def esc(value):
+        return html.escape(str(value or ""), quote=True)
+
+    titles = {
+        "new": "Создана запись",
+        "created": "Создана запись",
+        "appointment_created": "Создана запись",
+        "updated": "Запись изменена",
+        "appointment_updated": "Запись изменена",
+        "cancelled": "Запись отменена",
+        "appointment_cancelled": "Запись отменена",
+        "order_created": "Создан заказ-наряд",
+    }
+
+    lines = [
+        f"<b>{esc(titles.get(item.event_type, item.event_type))}</b>"
+    ]
+    for label, value in (
+        ("Время", item.starts_at),
+        ("Автомобиль", item.vehicle),
+        ("Клиент", item.client_name),
+        ("Телефон", item.client_phone),
+        ("Описание", item.description),
+    ):
+        if value:
+            lines.append(f"<b>{label}:</b> {esc(value)}")
+
+    if item.amount is not None:
+        lines.append(f"<b>Сумма:</b> {esc(item.amount)} ₽")
+
+    if item.appointment_url:
+        lines.append(
+            f'<a href="{esc(item.appointment_url)}">Открыть запись</a>'
+        )
+    return "\n".join(lines)
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -203,40 +314,25 @@ def create_link(
     authorization: Optional[str] = Header(default=None),
 ):
     verify_authorization(authorization)
-
     code = secrets.token_urlsafe(24)
     code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
     now = int(time.time())
     expires_at = now + 24 * 60 * 60
 
     with db() as conn:
-        conn.execute(
-            "DELETE FROM link_codes WHERE expires_at < ?",
-            (now,),
-        )
+        conn.execute("DELETE FROM link_codes WHERE expires_at < ?", (now,))
         conn.execute(
             """
-            INSERT INTO link_codes (
+            INSERT INTO link_codes(
                 code_hash, user_id, tenant_id, created_at, expires_at
-            )
-            VALUES (?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?)
             """,
-            (
-                code_hash,
-                item.user_id,
-                item.tenant_id,
-                now,
-                expires_at,
-            ),
+            (code_hash, item.user_id, item.tenant_id, now, expires_at),
         )
         conn.commit()
 
     link = f"https://t.me/{BOT_USERNAME}?start={quote(code, safe='')}"
-    return {
-        "url": link,
-        "link": link,
-        "expires_at": expires_at,
-    }
+    return {"url": link, "link": link, "expires_at": expires_at}
 
 
 @app.get("/api/link/{user_id}")
@@ -245,14 +341,11 @@ def check_link(
     authorization: Optional[str] = Header(default=None),
 ):
     verify_authorization(authorization)
-
     with db() as conn:
         rows = conn.execute(
             """
-            SELECT tenant_id, chat_id, linked_at
-            FROM subscriptions
-            WHERE user_id = ?
-            ORDER BY linked_at DESC
+            SELECT tenant_id, chat_id, linked_at FROM subscriptions
+            WHERE user_id=? ORDER BY linked_at DESC
             """,
             (user_id,),
         ).fetchall()
@@ -276,18 +369,238 @@ def delete_link(
     authorization: Optional[str] = Header(default=None),
 ):
     verify_authorization(authorization)
-
     with db() as conn:
         cursor = conn.execute(
-            "DELETE FROM subscriptions WHERE user_id = ?",
-            (user_id,),
+            "DELETE FROM subscriptions WHERE user_id=?", (user_id,)
         )
         conn.commit()
+    return {"ok": True, "deleted": cursor.rowcount}
 
-    return {
-        "ok": True,
-        "deleted": cursor.rowcount,
+
+def list_appointments(username):
+    result = autoservice_request(
+        "GET", "/api/bot/appointments", username
+    )
+    return result.get("appointments", [])
+
+
+def show_appointments(chat_id, username, purpose):
+    appointments = list_appointments(username)
+    if not appointments:
+        bot_reply(chat_id, "Записей не найдено.", main_menu())
+        return
+
+    keyboard = inline_rows(
+        appointments,
+        purpose,
+        lambda ap: (
+            f"#{ap.get('id')} · {ap.get('start', 'без даты')} · "
+            f"{ap.get('client', 'клиент')} · {ap.get('vehicle', '')}"
+        ),
+    )
+    bot_reply(chat_id, "Выберите запись:", keyboard)
+
+
+def start_create(chat_id, username):
+    save_state(
+        chat_id,
+        username,
+        {"flow": "create", "step": "client_name", "data": {}},
+    )
+    bot_reply(chat_id, "Создание записи.\nВведите имя клиента:", main_menu())
+
+
+def continue_create(chat_id, username, state, text):
+    data = state["data"]
+    step = state["step"]
+
+    prompts = {
+        "client_name": ("phone", "Введите телефон клиента:"),
+        "phone": ("start", "Введите дату и время, например 2026-12-07T10:30:"),
+        "start": ("make", "Введите марку автомобиля (или —):"),
+        "make": ("model", "Введите модель автомобиля (или —):"),
+        "model": ("plate", "Введите номер автомобиля (или —):"),
+        "plate": ("duration", "Введите длительность в минутах (по умолчанию 60):"),
     }
+
+    if step == "duration":
+        try:
+            duration = 60 if text.strip() in ("", "—", "-") else int(text)
+            if not 15 <= duration <= 600:
+                raise ValueError()
+        except ValueError:
+            bot_reply(chat_id, "Укажите длительность числом от 15 до 600 минут.")
+            return
+        data["duration"] = duration
+
+        posts_result = autoservice_request("GET", "/api/bot/posts", username)
+        posts = posts_result.get("posts", [])
+        if not posts:
+            clear_state(chat_id)
+            bot_reply(chat_id, "Нет доступных активных постов.", main_menu())
+            return
+        state["step"] = "choose_post"
+        state["data"] = data
+        save_state(chat_id, username, state)
+        bot_reply(
+            chat_id,
+            "Выберите пост для записи:",
+            inline_rows(posts, "createpost", lambda p: p.get("name", f"Пост {p['id']}")),
+        )
+        return
+
+    if step in prompts:
+        next_step, prompt = prompts[step]
+        value = text.strip()
+        if step in ("make", "model", "plate") and value in ("—", "-"):
+            value = ""
+        if step == "client_name" and not value:
+            bot_reply(chat_id, "Имя клиента не должно быть пустым.")
+            return
+        if step == "phone" and not value:
+            bot_reply(chat_id, "Телефон не должен быть пустым.")
+            return
+        if step == "start" and not value:
+            bot_reply(chat_id, "Введите дату и время записи.")
+            return
+        data[step] = value
+        state["step"] = next_step
+        state["data"] = data
+        save_state(chat_id, username, state)
+        bot_reply(chat_id, prompt, main_menu())
+
+
+def handle_callback(callback):
+    callback_id = callback.get("id")
+    message = callback.get("message") or {}
+    chat = message.get("chat") or {}
+    chat_id = chat.get("id")
+    message_id = message.get("message_id")
+    sender = callback.get("from") or {}
+    username = (sender.get("username") or "").lstrip("@").lower()
+    data = callback.get("data", "")
+
+    if not chat_id or not username:
+        answer_callback(callback_id, "Нужен Telegram username.")
+        return
+
+    try:
+        if data.startswith("createpost:"):
+            current = get_state(chat_id)
+            if not current:
+                answer_callback(callback_id, "Сценарий устарел. Начните заново.")
+                return
+            stored_username, state = current
+            if stored_username != username or state.get("step") != "choose_post":
+                answer_callback(callback_id, "Сценарий устарел.")
+                return
+
+            post_id = int(data.split(":", 1)[1])
+            form = state["data"]
+            payload = {
+                "client_name": form["client_name"],
+                "phone": form["phone"],
+                "start": form["start"],
+                "duration": form.get("duration", 60),
+                "make": form.get("make", ""),
+                "model": form.get("model", ""),
+                "plate": form.get("plate", ""),
+                "post_id": post_id,
+            }
+            autoservice_request(
+                "POST", "/api/bot/appointments", username, payload
+            )
+            clear_state(chat_id)
+            answer_callback(callback_id, "Запись создана")
+            if message_id:
+                edit_message(chat_id, message_id, "Запись успешно создана.")
+            return
+
+        if data.startswith("addappt:"):
+            appointment_id = int(data.split(":", 1)[1])
+            result = autoservice_request(
+                "GET", "/api/bot/catalog?kind=all", username
+            )
+            services = result.get("services", [])
+            parts = result.get("parts", [])
+            entries = [
+                dict(x, kind="service") for x in services[:25]
+            ] + [
+                dict(x, kind="part") for x in parts[:25]
+            ]
+            if not entries:
+                answer_callback(callback_id, "Каталог пуст.")
+                return
+
+            save_state(
+                chat_id,
+                username,
+                {"flow": "additem", "step": "choose_item",
+                 "appointment_id": appointment_id, "items": entries},
+            )
+            rows = []
+            for item in entries[:40]:
+                rows.append([{
+                    "text": (
+                        f"{'Услуга' if item['kind'] == 'service' else 'Товар'}: "
+                        f"{item.get('name', 'Позиция')} · {item.get('price', 0)} ₽"
+                    )[:60],
+                    "callback_data": f"item:{item['kind']}:{item['id']}",
+                }])
+            answer_callback(callback_id)
+            bot_reply(chat_id, "Выберите позицию:", {"inline_keyboard": rows})
+            return
+
+        if data.startswith("item:"):
+            current = get_state(chat_id)
+            if not current:
+                answer_callback(callback_id, "Сценарий устарел.")
+                return
+            stored_username, state = current
+            if stored_username != username or state.get("flow") != "additem":
+                answer_callback(callback_id, "Сценарий устарел.")
+                return
+            _, kind, item_id = data.split(":", 2)
+            appointment_id = int(state["appointment_id"])
+            autoservice_request(
+                "POST",
+                f"/api/bot/appointments/{appointment_id}/items",
+                username,
+                {"kind": kind, "id": int(item_id), "qty": 1},
+            )
+            clear_state(chat_id)
+            answer_callback(callback_id, "Позиция добавлена")
+            bot_reply(
+                chat_id,
+                f"Позиция добавлена в запись #{appointment_id}.",
+                main_menu(),
+            )
+            return
+
+        if data.startswith("closeappt:"):
+            appointment_id = int(data.split(":", 1)[1])
+            save_state(
+                chat_id,
+                username,
+                {"flow": "close", "step": "payment",
+                 "appointment_id": appointment_id},
+            )
+            answer_callback(callback_id)
+            bot_reply(
+                chat_id,
+                "Отправьте цель оплаты, например cashbox:1 или mechanic:5:",
+                main_menu(),
+            )
+            return
+
+        answer_callback(callback_id, "Неизвестное действие.")
+    except (RuntimeError, ValueError, TypeError) as exc:
+        answer_callback(callback_id, "Не удалось выполнить действие.")
+        bot_reply(
+            chat_id,
+            f"Операция не выполнена: {command_error(exc)}",
+            main_menu(),
+        )
 
 
 @app.post("/telegram/webhook")
@@ -298,8 +611,7 @@ async def telegram_webhook(
     if (
         not x_telegram_bot_api_secret_token
         or not hmac.compare_digest(
-            x_telegram_bot_api_secret_token,
-            WEBHOOK_SECRET,
+            x_telegram_bot_api_secret_token, WEBHOOK_SECRET
         )
     ):
         raise HTTPException(status_code=403, detail="forbidden")
@@ -309,12 +621,17 @@ async def telegram_webhook(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="invalid_json") from exc
 
+    callback = update.get("callback_query")
+    if callback:
+        handle_callback(callback)
+        return {"ok": True}
+
     message = update.get("message") or {}
     text = message.get("text", "")
     chat = message.get("chat") or {}
     sender = message.get("from") or {}
     chat_id = chat.get("id")
-    username = sender.get("username")
+    username = (sender.get("username") or "").lstrip("@").lower()
 
     if not chat_id or not isinstance(text, str):
         return {"ok": True}
@@ -323,64 +640,53 @@ async def telegram_webhook(
     command = parts[0].split("@", 1)[0] if parts else ""
     argument = parts[1].strip() if len(parts) == 2 else ""
 
-    # Сохраняем текущий сценарий подключения по одноразовой ссылке.
     if command == "/start":
         reply = "Ссылка подключения недействительна или устарела."
-
         if argument:
-            code_hash = hashlib.sha256(argument.encode("utf-8")).hexdigest()
+            code_hash = hashlib.sha256(argument.encode()).hexdigest()
             now = int(time.time())
-
             with db() as conn:
                 row = conn.execute(
                     """
-                    SELECT user_id, tenant_id
-                    FROM link_codes
-                    WHERE code_hash = ? AND expires_at >= ?
+                    SELECT user_id, tenant_id FROM link_codes
+                    WHERE code_hash=? AND expires_at>=?
                     """,
                     (code_hash, now),
                 ).fetchone()
-
                 if row:
                     conn.execute(
                         """
-                        INSERT INTO subscriptions (
-                            user_id, tenant_id, chat_id, linked_at
-                        )
+                        INSERT INTO subscriptions(user_id, tenant_id, chat_id, linked_at)
                         VALUES (?, ?, ?, ?)
                         ON CONFLICT(user_id, chat_id) DO UPDATE SET
-                            tenant_id = excluded.tenant_id,
-                            linked_at = excluded.linked_at
+                            tenant_id=excluded.tenant_id,
+                            linked_at=excluded.linked_at
                         """,
                         (row["user_id"], row["tenant_id"], str(chat_id), now),
                     )
                     conn.execute(
-                        "DELETE FROM link_codes WHERE code_hash = ?",
+                        "DELETE FROM link_codes WHERE code_hash=?",
                         (code_hash,),
                     )
                     conn.commit()
-                    reply = (
-                        "? Уведомления подключены.\n"
-                        "Для команд сайта используйте меню ниже."
-                    )
+                    reply = "Уведомления подключены. Используйте меню ниже."
+        bot_reply(chat_id, reply, main_menu())
+        return {"ok": True}
 
-        try:
-            bot_reply(chat_id, reply, main_menu())
-        except RuntimeError:
-            pass
+    if command in ("/cancel", "Отмена"):
+        clear_state(chat_id)
+        bot_reply(chat_id, "Действие отменено.", main_menu())
         return {"ok": True}
 
     if command in ("/help", "Помощь"):
         bot_reply(
             chat_id,
-            "Команды сайта доступны после подключения уведомлений "
-            "по ссылке из личного кабинета. Для записи и каталога "
-            "сайт проверяет ваш Telegram username, роль и организацию.",
+            "Выберите действие в меню. Для создания записи бот запросит "
+            "данные клиента и автомобиля, затем предложит выбрать пост.",
             main_menu(),
         )
         return {"ok": True}
 
-    # Не допускаем вызовы API сайта без Telegram username.
     if not username:
         bot_reply(
             chat_id,
@@ -389,144 +695,89 @@ async def telegram_webhook(
         )
         return {"ok": True}
 
-    username = username.lstrip("@").lower()
-
     try:
-        if text == "Мои записи":
-            result = autoservice_request(
-                "GET",
-                "/api/bot/appointments",
-                username,
-            )
-            appointments = result.get("appointments", [])
-            if not appointments:
-                bot_reply(chat_id, "Записей не найдено.", main_menu())
+        current = get_state(chat_id)
+        if current:
+            stored_username, state = current
+            if stored_username != username:
+                clear_state(chat_id)
+                current = None
+            elif state.get("flow") == "create":
+                continue_create(chat_id, username, state, text)
+                return {"ok": True}
+            elif state.get("flow") == "close" and state.get("step") == "payment":
+                target = text.strip()
+                if not (
+                    target.startswith("cashbox:")
+                    or target.startswith("mechanic:")
+                ):
+                    bot_reply(
+                        chat_id,
+                        "Неверный формат. Пример: cashbox:1 или mechanic:5",
+                    )
+                    return {"ok": True}
+                appointment_id = int(state["appointment_id"])
+                autoservice_request(
+                    "POST",
+                    f"/api/bot/appointments/{appointment_id}/close",
+                    username,
+                    {"payment_target": target},
+                )
+                clear_state(chat_id)
+                bot_reply(
+                    chat_id,
+                    f"Заказ #{appointment_id} закрыт.",
+                    main_menu(),
+                )
                 return {"ok": True}
 
-            for ap in appointments[:20]:
-                lines = [
-                    f"Запись #{ap.get('id', '—')}",
-                    f"Статус: {ap.get('status', '—')}",
-                    f"Время: {ap.get('start', '—')}",
-                    f"Клиент: {ap.get('client', '—')}",
-                    f"Автомобиль: {ap.get('vehicle', '—')}",
-                    f"Сумма: {ap.get('total', 0)} ₽",
-                ]
-                bot_reply(chat_id, "\n".join(lines), main_menu())
+        if text == "Мои записи":
+            appointments = list_appointments(username)
+            if not appointments:
+                bot_reply(chat_id, "Записей не найдено.", main_menu())
+            else:
+                for ap in appointments[:20]:
+                    bot_reply(
+                        chat_id,
+                        "\n".join([
+                            f"Запись #{ap.get('id', '—')}",
+                            f"Статус: {ap.get('status', '—')}",
+                            f"Время: {ap.get('start', '—')}",
+                            f"Клиент: {ap.get('client', '—')}",
+                            f"Автомобиль: {ap.get('vehicle', '—')}",
+                            f"Сумма: {ap.get('total', 0)} ₽",
+                        ]),
+                        main_menu(),
+                    )
+            return {"ok": True}
+
+        if text == "Создать запись":
+            start_create(chat_id, username)
+            return {"ok": True}
+
+        if text == "Добавить позицию":
+            show_appointments(chat_id, username, "addappt")
+            return {"ok": True}
+
+        if text == "Закрыть заказ":
+            show_appointments(chat_id, username, "closeappt")
             return {"ok": True}
 
         if text == "Каталог":
             result = autoservice_request(
-                "GET",
-                "/api/bot/catalog?kind=all",
-                username,
+                "GET", "/api/bot/catalog?kind=all", username
             )
             lines = ["Услуги:"]
             lines.extend(
-                f"#{x.get('id')} {x.get('name')} — {x.get('price', 0)} ₽"
+                f"{x.get('name')} — {x.get('price', 0)} ₽"
                 for x in result.get("services", [])[:30]
             )
             lines.append("\nТовары:")
             lines.extend(
-                f"#{x.get('id')} {x.get('name')} — {x.get('price', 0)} ₽"
+                f"{x.get('name')} — {x.get('price', 0)} ₽"
                 for x in result.get("parts", [])[:30]
             )
             bot_reply(chat_id, "\n".join(lines)[:3800], main_menu())
-            return {"ok": True}
-
-        if text == "Добавить позицию":
-            bot_reply(
-                chat_id,
-                "Добавление позиции: отправьте одной строкой "
-                "ID_ЗАПИСИ тип ID_ПОЗИЦИИ количество.\n"
-                "Тип: service или part.\n"
-                "Пример: 123 service 12 1\n\n"
-                "Для произвольной позиции используйте:\n"
-                "ID_ЗАПИСИ custom_service название | цена\n"
-                "Пример: 123 custom_service Диагностика | 1500",
-                main_menu(),
-            )
-            return {"ok": True}
-
-        # Однострочная команда добавления позиции из каталога.
-        if text[:1].isdigit():
-            fields = text.split(maxsplit=3)
-            if len(fields) == 4 and fields[1] in ("service", "part"):
-                appointment_id = int(fields[0])
-                item_id = int(fields[2])
-                qty = int(fields[3])
-                result = autoservice_request(
-                    "POST",
-                    f"/api/bot/appointments/{appointment_id}/items",
-                    username,
-                    {
-                        "kind": fields[1],
-                        "id": item_id,
-                        "qty": qty,
-                    },
-                )
-                bot_reply(
-                    chat_id,
-                    f"Позиция добавлена в запись #{appointment_id}.",
-                    main_menu(),
-                )
-                return {"ok": True}
-
-            # Произвольная услуга: ID custom_service название | цена
-            if len(fields) >= 3 and fields[1] == "custom_service":
-                appointment_id = int(fields[0])
-                if "|" not in fields[2]:
-                    bot_reply(
-                        chat_id,
-                        "Формат: ID custom_service Название | Цена",
-                        main_menu(),
-                    )
-                    return {"ok": True}
-                name, price = fields[2].rsplit("|", 1)
-                autoservice_request(
-                    "POST",
-                    f"/api/bot/appointments/{appointment_id}/items",
-                    username,
-                    {
-                        "kind": "custom_service",
-                        "name": name.strip(),
-                        "price": float(price.strip().replace(",", ".")),
-                        "qty": 1,
-                    },
-                )
-                bot_reply(
-                    chat_id,
-                    f"Произвольная услуга добавлена в запись #{appointment_id}.",
-                    main_menu(),
-                )
-                return {"ok": True}
-
-        if text == "Закрыть заказ":
-            bot_reply(
-                chat_id,
-                "Отправьте: ID_ЗАПИСИ цель_оплаты\n"
-                "Примеры: 123 cashbox:1 или 123 mechanic:5",
-                main_menu(),
-            )
-            return {"ok": True}
-
-        # Закрытие: строка вида "123 cashbox:1" или "123 mechanic:5".
-        if len(parts) == 2 and parts[0].isdigit() and (
-            parts[1].startswith("cashbox:")
-            or parts[1].startswith("mechanic:")
-        ):
-            appointment_id = int(parts[0])
-            result = autoservice_request(
-                "POST",
-                f"/api/bot/appointments/{appointment_id}/close",
-                username,
-                {"payment_target": parts[1]},
-            )
-            bot_reply(
-                chat_id,
-                f"Заказ #{appointment_id} закрыт.",
-                main_menu(),
-            )
             return {"ok": True}
 
         bot_reply(
@@ -534,7 +785,6 @@ async def telegram_webhook(
             "Выберите действие в меню или отправьте /help.",
             main_menu(),
         )
-
     except (RuntimeError, ValueError, TypeError) as exc:
         bot_reply(
             chat_id,
@@ -556,23 +806,13 @@ def notify_event(
     with db() as conn:
         rows = conn.execute(
             """
-            SELECT DISTINCT chat_id
-            FROM subscriptions
-            WHERE tenant_id = ?
+            SELECT DISTINCT chat_id FROM subscriptions WHERE tenant_id=?
             """,
             (item.tenant_id,),
         ).fetchall()
 
-    if not rows:
-        return {
-            "ok": True,
-            "sent": 0,
-            "failed": 0,
-        }
-
     sent = 0
     failed = 0
-
     for row in rows:
         try:
             telegram(
@@ -593,19 +833,11 @@ def notify_event(
             detail="telegram_delivery_failed",
         )
 
-    return {
-        "ok": True,
-        "sent": sent,
-        "failed": failed,
-    }
+    return {"ok": True, "sent": sent, "failed": failed}
 
 
 if __name__ == "__main__":
     import uvicorn
 
     port = int(os.getenv("PORT", "3000"))
-    uvicorn.run(
-        app,
-        host="0.0.0.0",
-        port=port,
-    )
+    uvicorn.run(app, host="0.0.0.0", port=port)
